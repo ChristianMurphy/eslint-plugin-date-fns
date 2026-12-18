@@ -23,7 +23,43 @@ type MessageIds =
   | "banNewDateString"
   | "banDateParse"
   | "suggestParse"
-  | "suggestParseISO";
+  | "suggestParseISO"
+  | "suggestParseISOLocal"
+  | "suggestParseISOOffset"
+  | "suggestParseISOUtc";
+
+/**
+ * The ECMAScript date-time string format with a time part, hours 00 to 23.
+ * `new Date` and `parseISO` read it as the same instant when it has an
+ * offset, and as the same local time when it has none.
+ */
+const DATE_TIME_STRING_FORMAT =
+  /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):\d\d(?::\d\d(?:\.(\d{3}))?)?(?:Z|[+-](?:[01]\d|2[0-3]):\d\d)?$/;
+
+/**
+ * The ECMAScript date-only forms. `new Date` reads them as UTC midnight,
+ * `parseISO` as local midnight.
+ */
+const DATE_ONLY_FORMAT = /^\d{4}(?:-\d\d(?:-\d\d)?)?$/;
+
+/**
+ * Matches strings that `parseISO` reads with a UTC offset: a `Z`, or a sign
+ * after the time separator.
+ */
+const UTC_OFFSET = /Z|^[^T ]*[T ].*[+-]/;
+
+/**
+ * Checks if `new Date` and `parseISO` give the same value in every time zone
+ * for a string that `parseISO` accepts, so the date and the minute, second
+ * and offset ranges are already valid.
+ */
+function keepsValue(value: string, parsed: Date): boolean {
+  const match = DATE_TIME_STRING_FORMAT.exec(value);
+  if (!match) return false;
+  // parseISO adds fractional seconds in floating point, which can lose a
+  // millisecond in the first minute of 1970-01-01.
+  return parsed.getUTCMilliseconds() === Number(match[1] ?? "0");
+}
 
 /**
  * Checks if node is a string literal.
@@ -157,8 +193,15 @@ export default createRule<Options, MessageIds>({
         "Avoid new Date(string). Use date-fns `parseISO` or `parse`.",
       banDateParse:
         "Avoid Date.parse(string). Use date-fns `parseISO` or `parse`.",
-      suggestParse: 'Use date-fns parse({{expr}}, "{{fmt}}", {{ref}}).',
-      suggestParseISO: "Use date-fns parseISO({{expr}}).",
+      suggestParse:
+        'Use date-fns parse({{expr}}, "{{fmt}}", {{ref}}){{suffix}}.',
+      suggestParseISO: "Use date-fns parseISO({{expr}}){{suffix}}.",
+      suggestParseISOLocal:
+        "Use date-fns {{replacement}}, which reads the string as local time.",
+      suggestParseISOOffset:
+        "Use date-fns {{replacement}}, which reads the string with its UTC offset.",
+      suggestParseISOUtc:
+        "Use date-fns {{replacement}}, which keeps the UTC midnight the original reads.",
     },
   },
   defaultOptions: [
@@ -234,67 +277,106 @@ export default createRule<Options, MessageIds>({
       return false;
     }
 
-    function tryIsoLiteralAutofix(argument: TSESTree.Node) {
+    /**
+     * Reports a string literal that `parseISO` accepts. Autofixes only where
+     * the value stays the same; otherwise offers the rewrite as suggestions.
+     */
+    function reportIsoLiteral(
+      node: TSESTree.NewExpression | TSESTree.CallExpression,
+      argument: TSESTree.Node,
+    ): boolean {
       const raw = literalText(argument);
-      if (!raw) return;
+      if (!raw) return false;
       // strip quotes to test
       const value =
         raw[0] === '"' || raw[0] === "'" || raw[0] === "`"
           ? raw.slice(1, -1)
           : raw;
-      try {
-        const d = parseISO(value);
-        if (isValid(d)) {
-          return (fixer: TSESLint.RuleFixer, node: TSESTree.Node) => {
-            return createImportAndReplaceFix(
-              context,
-              fixer,
-              ["parseISO"],
-              node,
-              `parseISO(${raw})`,
-            );
-          };
-        }
-      } catch {
-        // not ISO
+      const parsed = parseISO(value);
+      if (!isValid(parsed)) return false;
+
+      const isDateParse =
+        node.type === "CallExpression" &&
+        isCallExpressionWithMemberExpression(node) &&
+        node.callee.property.name === "parse";
+      const messageId = isDateParse ? "banDateParse" : "banNewDateString";
+      // Date.parse returns a number, parseISO a Date
+      const replacement = (literal: string) =>
+        isDateParse ? `parseISO(${literal}).getTime()` : `parseISO(${literal})`;
+      const replaceWith =
+        (literal: string) =>
+        (fixer: TSESLint.RuleFixer): TSESLint.RuleFix[] =>
+          createImportAndReplaceFix(
+            context,
+            fixer,
+            ["parseISO"],
+            node,
+            replacement(literal),
+          );
+
+      if (keepsValue(value, parsed)) {
+        context.report({ node, messageId, fix: replaceWith(raw) });
+        return true;
       }
+
+      const suggest: TSESLint.SuggestionReportDescriptor<MessageIds>[] = [];
+      if (DATE_ONLY_FORMAT.test(value)) {
+        const quote = raw.charAt(0);
+        const date = `${value}-01-01`.slice(0, 10);
+        const utcMidnight = `${quote}${date}T00:00:00Z${quote}`;
+        suggest.push({
+          messageId: "suggestParseISOUtc",
+          data: { replacement: replacement(utcMidnight) },
+          fix: replaceWith(utcMidnight),
+        });
+      }
+      suggest.push({
+        messageId: UTC_OFFSET.test(value)
+          ? "suggestParseISOOffset"
+          : "suggestParseISOLocal",
+        data: { replacement: replacement(raw) },
+        fix: replaceWith(raw),
+      });
+      context.report({ node, messageId, suggest });
+      return true;
     }
 
     function suggestParseAndParseISO(node: TSESTree.Node, exprText: string) {
       const fmt = options.formatPlaceholder ?? "yyyy-MM-dd";
       const reference = options.refDateExpression ?? "new Date()";
+      const isDateParse =
+        node.type === "CallExpression" &&
+        isCallExpressionWithMemberExpression(node) &&
+        node.callee.property.name === "parse";
+      // Date.parse returns a number, parseISO and parse a Date
+      const suffix = isDateParse ? ".getTime()" : "";
       context.report({
         node,
-        messageId:
-          node.type === "CallExpression" &&
-          isCallExpressionWithMemberExpression(node) &&
-          node.callee.property.name === "parse"
-            ? "banDateParse"
-            : "banNewDateString",
+        messageId: isDateParse ? "banDateParse" : "banNewDateString",
         suggest: [
           {
             messageId: "suggestParseISO",
-            data: { expr: exprText },
+            data: { expr: exprText, suffix },
             fix(fixer) {
               return createImportAndReplaceFix(
                 context,
                 fixer,
                 ["parseISO"],
                 node,
-                `parseISO(${exprText})`,
+                `parseISO(${exprText})${suffix}`,
               );
             },
           },
           {
             messageId: "suggestParse",
-            data: { fmt, ref: reference, expr: exprText },
+            data: { fmt, ref: reference, expr: exprText, suffix },
             fix(fixer) {
               return createImportAndReplaceFix(
                 context,
                 fixer,
                 ["parse"],
                 node,
-                `parse(${exprText}, '${fmt}', ${reference})`,
+                `parse(${exprText}, '${fmt}', ${reference})${suffix}`,
               );
             },
           },
@@ -343,23 +425,8 @@ export default createRule<Options, MessageIds>({
       node: TSESTree.NewExpression | TSESTree.CallExpression,
       argument: TSESTree.Node,
     ) {
-      // Handle string literal: try ISO autofix
-      const literalFix = tryIsoLiteralAutofix(argument);
-      if (literalFix) {
-        const isDateParse =
-          node.type === "CallExpression" &&
-          isCallExpressionWithMemberExpression(node) &&
-          node.callee.property.name === "parse";
-
-        context.report({
-          node,
-          messageId: isDateParse ? "banDateParse" : "banNewDateString",
-          fix(fixer) {
-            return literalFix(fixer, node);
-          },
-        });
-        return;
-      }
+      // Handle string literal that parseISO accepts
+      if (reportIsoLiteral(node, argument)) return;
 
       // Otherwise: suggestions (parseISO + parse)
       const exprText = sourceCode.getText(argument);

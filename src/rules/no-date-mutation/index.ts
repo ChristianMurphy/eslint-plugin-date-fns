@@ -24,6 +24,7 @@ type MessageIds =
   | "mutatingDate"
   | "mutatingDateMismatch"
   | "mutatingDateUnsafe"
+  | "suggestImmutable"
   | "suggestUTCIntent"
   | "suggestLocalIntent";
 
@@ -501,6 +502,55 @@ function hasAliasReadAfterMutation(
   return { hasAlias: false };
 }
 
+/**
+ * Checks if identifier is bound by an import or a const-like declaration.
+ */
+function isConstantBinding(
+  id: TSESTree.Identifier,
+  sourceCode: TSESLint.SourceCode,
+): boolean {
+  const variable = ASTUtils.findVariable(sourceCode.getScope(id), id);
+  if (!variable) return false;
+
+  return variable.defs.some(
+    (definition) =>
+      definition.type === "ImportBinding" ||
+      (definition.type === "Variable" &&
+        definition.parent.kind !== "let" &&
+        definition.parent.kind !== "var"),
+  );
+}
+
+/**
+ * Returns why the mutation cannot be rewritten to `receiver = ...`, if it cannot.
+ */
+function findRewriteBlocker(
+  node: TSESTree.CallExpression,
+  receiver: TSESTree.Expression,
+  sourceCode: TSESLint.SourceCode,
+): string | undefined {
+  if (receiver.type === "Identifier") {
+    if (isConstantBinding(receiver, sourceCode)) {
+      return `"${receiver.name}" cannot be reassigned`;
+    }
+  } else if (
+    receiver.type !== "MemberExpression" ||
+    node.parent.type === "ChainExpression"
+  ) {
+    return "the receiver is not a variable or property";
+  }
+
+  const parent = node.parent;
+  const isStatement =
+    parent.type === "ExpressionStatement" ||
+    (parent.type === "ForStatement" && parent.update === node);
+  if (!isStatement) {
+    return "the call is not a statement of its own, and the rewrite would turn its value from a number into a Date";
+  }
+
+  return undefined;
+}
+
 export default createRule<Options, MessageIds>({
   name: "no-date-mutation",
   meta: {
@@ -509,15 +559,15 @@ export default createRule<Options, MessageIds>({
       description:
         "Disallow in-place Date mutation. Prefer immutable date-fns alternatives.",
     },
-    fixable: "code",
     hasSuggestions: true,
     schema: [],
     messages: {
       mutatingDate:
-        "Avoid mutating Date in place. Rewritten to immutable date-fns usage.",
+        "Avoid mutating Date in place. Prefer immutable date-fns usage.",
       mutatingDateMismatch:
         "Date mutation has unclear intent ({{reason}}). Review suggestions to clarify.",
-      mutatingDateUnsafe: "Cannot autofix Date mutation - {{reason}}.",
+      mutatingDateUnsafe: "Cannot rewrite Date mutation - {{reason}}.",
+      suggestImmutable: "Rewrite to immutable date-fns usage",
       suggestUTCIntent: "Use UTC arithmetic (primary suggestion)",
       suggestLocalIntent: "Use local arithmetic",
     },
@@ -533,6 +583,39 @@ export default createRule<Options, MessageIds>({
     function generateTemporaryVariableName(): string {
       dateFixCounter++;
       return `__dateFix${dateFixCounter}`;
+    }
+
+    function reportUnsafeRewrite(
+      node: TSESTree.CallExpression,
+      receiver: TSESTree.Expression,
+    ): boolean {
+      const rewriteBlocker = findRewriteBlocker(node, receiver, sourceCode);
+      if (!rewriteBlocker) return false;
+
+      context.report({
+        node,
+        messageId: "mutatingDateUnsafe",
+        data: { reason: rewriteBlocker },
+      });
+      return true;
+    }
+
+    function reportMutation({
+      node,
+      receiver,
+      fix,
+    }: {
+      node: TSESTree.CallExpression;
+      receiver: TSESTree.Expression;
+      fix: TSESLint.ReportFixFunction;
+    }) {
+      if (reportUnsafeRewrite(node, receiver)) return;
+
+      context.report({
+        node,
+        messageId: "mutatingDate",
+        suggest: [{ messageId: "suggestImmutable", fix }],
+      });
     }
 
     return {
@@ -596,6 +679,8 @@ export default createRule<Options, MessageIds>({
         const arithmetic = detectArithmetic(node, setterName);
         if (arithmetic) {
           if (arithmetic.mismatch) {
+            if (reportUnsafeRewrite(node, receiver)) return;
+
             const normalized = normalizeUnit(arithmetic.delta, arithmetic.unit);
             const isAddition = normalized.delta > 0;
             const absoluteDelta = Math.abs(normalized.delta);
@@ -777,13 +862,13 @@ export default createRule<Options, MessageIds>({
     };
 
     function reportSingleMutation(mutation: MutationInfo) {
-      const { node, receiverText, isUTC, type } = mutation;
+      const { node, receiver, receiverText, isUTC, type } = mutation;
 
       if (type === "midnight") {
         const tzOption = isUTC ? `, { in: tz('UTC') }` : "";
-        context.report({
+        reportMutation({
           node,
-          messageId: "mutatingDate",
+          receiver,
           fix(fixer) {
             const fixes: TSESLint.RuleFix[] = [];
             const dateFnsImportFix = ensureDateFnsNamedImports(context, fixer, [
@@ -806,9 +891,9 @@ export default createRule<Options, MessageIds>({
           },
         });
       } else if (type === "timestamp") {
-        context.report({
+        reportMutation({
           node,
-          messageId: "mutatingDate",
+          receiver,
           fix(fixer) {
             const fixes: TSESLint.RuleFix[] = [];
             const importFix = ensureDateFnsNamedImports(context, fixer, [
@@ -826,9 +911,9 @@ export default createRule<Options, MessageIds>({
         });
       } else if (type === "arithmetic" && mutation.arithmeticInfo) {
         const { functionName, delta, tzOption } = mutation.arithmeticInfo;
-        context.report({
+        reportMutation({
           node,
-          messageId: "mutatingDate",
+          receiver,
           fix(fixer) {
             const fixes: TSESLint.RuleFix[] = [];
             if (isUTC) {
@@ -858,9 +943,9 @@ export default createRule<Options, MessageIds>({
         const effectiveArgumentText =
           temporaryVariableName || mutation.argumentText;
 
-        context.report({
+        reportMutation({
           node,
-          messageId: "mutatingDate",
+          receiver,
           fix(fixer) {
             const fixes: TSESLint.RuleFix[] = [];
             const dateFnsImportFix = ensureDateFnsNamedImports(context, fixer, [
@@ -932,9 +1017,9 @@ export default createRule<Options, MessageIds>({
         if (!mutation) continue;
 
         if (index === 0) {
-          context.report({
+          reportMutation({
             node: mutation.node,
-            messageId: "mutatingDate",
+            receiver: mutation.receiver,
             fix(fixer) {
               const fixes: TSESLint.RuleFix[] = [];
 

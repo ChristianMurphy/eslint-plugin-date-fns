@@ -59,10 +59,15 @@ const d3 = new Date(unknownValue as any);
 
 ## Autofix and Suggestions
 
-This rule provides different behaviors depending on the input:
+This rule autofixes only where the replacement gives the same value in every time zone:
 
-- For ISO string literals that parseISO can handle: automatically fixes to `parseISO(literal)` and adds the import
+- For date-time literals in the ECMAScript date-time string format (`YYYY-MM-DDTHH:mm`, optionally `:ss` and `.sss`, optionally `Z` or `±HH:mm`): automatically fixes `new Date(literal)` to `parseISO(literal)` and `Date.parse(literal)` to `parseISO(literal).getTime()`, which keeps the number, and adds the import. With an offset both read the same instant; without one both read local time.
+- For other string literals that parseISO can handle: provides suggestions instead, because the value can change.
+  - Date-only strings (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`) are UTC midnight for `new Date` and `Date.parse` but local midnight for `parseISO`. The first suggestion keeps the instant, for example `parseISO("2024-01-01T00:00:00Z")` for `new Date("2024-01")`; the second keeps the literal and reads it as local time.
+  - Other forms, such as `20240101`, `2024-W01-1` or `2024-01-01T10Z`, are outside the ECMAScript format, so `new Date` may give Invalid Date or an engine-specific value. The suggestion is `parseISO(literal)`.
+  - `T24:00`, and fractional seconds in the first minute of 1970-01-01 (where `parseISO` can be a millisecond off), also get suggestions.
 - For non-ISO string literals and string variables: provides suggestions for both `parseISO(value)` and `parse(value, format, referenceDate)`
+- Every `Date.parse` suggestion ends in `.getTime()`, so the result stays a number.
 
 ## Options
 
