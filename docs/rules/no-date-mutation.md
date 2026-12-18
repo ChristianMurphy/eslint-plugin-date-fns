@@ -2,9 +2,7 @@
 
 Disallow in-place mutation of `Date` instances. Prefer immutable date-fns alternatives.
 
-🔧 Automatically fixable by the [`--fix` CLI option](https://eslint.org/docs/latest/use/command-line-interface#--fix)
-
-💡 Provides suggestions for ambiguous cases
+💡 Provides suggestions
 
 ## Type information
 
@@ -20,7 +18,7 @@ JavaScript's `Date` object is mutable by default, which can lead to:
 - Testing challenges requiring extensive mocking
 - Inconsistency with modern functional programming practices
 
-This rule automatically converts most mutation patterns to immutable date-fns equivalents, and provides suggestions for ambiguous cases.
+This rule suggests immutable date-fns rewrites for most mutation patterns. It does not autofix them: a rewrite reassigns the variable or property, so anything else that holds the same `Date` (the caller of a function, another object, an alias) keeps the old value. Apply a suggestion only where nothing else relies on the mutation.
 
 ## Examples
 
@@ -73,11 +71,9 @@ d = set(d, { hours: 14 });
 let d2 = new Date();
 d2 = addMonths(d2, 1);
 
-// Function parameter (shadow to allow reassignment)
+// Function parameter (return a new Date instead of changing the caller's)
 function updateDate(date) {
-  let date = date;
-  date = set(date, { year: 2024 });
-  return date;
+  return set(date, { year: 2024 });
 }
 
 // Midnight zeroing
@@ -93,9 +89,9 @@ d = set(d, { date: 15 }, { in: tz('UTC') });
 d = set(d, { year: 2024, month: 5, date: 15 });
 ```
 
-## Automatic Fixes
+## Suggested Rewrites
 
-The rule provides automatic fixes for most common patterns:
+The rule suggests rewrites for most common patterns. Suggestions are applied one at a time, for example from an editor; `eslint --fix` does not apply them.
 
 ### 1. Simple Field Updates → `set()`
 
@@ -104,7 +100,7 @@ The rule provides automatic fixes for most common patterns:
 d.setHours(14);
 d.setMinutes(30);
 
-// After (auto-fixed)
+// After (suggested)
 d = set(d, { hours: 14 });
 d = set(d, { minutes: 30 });
 ```
@@ -115,7 +111,7 @@ d = set(d, { minutes: 30 });
 // Before
 d.setHours(0, 0, 0, 0);
 
-// After (auto-fixed)
+// After (suggested)
 d = startOfDay(d);
 ```
 
@@ -125,7 +121,7 @@ d = startOfDay(d);
 // Before
 d.setTime(1609459200000);
 
-// After (auto-fixed)
+// After (suggested)
 d = toDate(1609459200000);
 ```
 
@@ -137,13 +133,13 @@ The rule normalizes arithmetic to the largest fitting unit:
 // Before
 d.setHours(d.getHours() + 48);
 
-// After (auto-fixed, normalized to days)
+// After (suggested, normalized to days)
 d = addDays(d, 2);
 
 // Before
 d.setMonth(d.getMonth() + 6);
 
-// After (auto-fixed, normalized to quarters)
+// After (suggested, normalized to quarters)
 d = addQuarters(d, 2);
 ```
 
@@ -157,7 +153,7 @@ Supported units (with normalization):
 // Before
 d.setUTCHours(14);
 
-// After (auto-fixed)
+// After (suggested)
 d = set(d, { hours: 14 }, { in: tz('UTC') });
 ```
 
@@ -169,7 +165,7 @@ d.setFullYear(2024);
 d.setMonth(5);
 d.setDate(15);
 
-// After (auto-fixed)
+// After (suggested)
 d = set(d, { year: 2024, month: 5, date: 15 });
 ```
 
@@ -180,15 +176,37 @@ d = set(d, { year: 2024, month: 5, date: 15 });
 d.setHours(sideEffect());
 d.setMinutes(anotherEffect());
 
-// After (auto-fixed)
+// After (suggested)
 const __dateFix1 = sideEffect();
 const __dateFix2 = anotherEffect();
 d = set(d, { hours: __dateFix1, minutes: __dateFix2 });
 ```
 
+### Differences Around DST Changes and Month Ends
+
+A suggested rewrite can give a different date than the setter it replaces:
+
+```js
+// let clock = new Date(2024, 9, 27, 2, 30), with TZ=Europe/Oslo (clocks go back that night)
+
+// Before: 2024-10-27T02:30:00.000Z (sets the local hour)
+clock.setHours(clock.getHours() + 1);
+
+// After (suggested): 2024-10-27T01:30:00.000Z (adds one hour of elapsed time)
+clock = addHours(clock, 1);
+
+// let due = new Date(2024, 0, 31)
+
+// Before: March 2 (February 31 overflows)
+due.setMonth(1);
+
+// After (suggested): February 29 (set() clamps the day)
+due = set(due, { month: 1 });
+```
+
 ## Suggestions for Ambiguous Cases
 
-Some patterns are ambiguous and cannot be auto-fixed. The rule provides suggestions instead:
+Some patterns are ambiguous. The rule offers a suggestion for each reading:
 
 ### UTC/Local Mismatch
 
@@ -208,12 +226,29 @@ d = addHours(d, 1);
 
 ## Report-Only Cases
 
+### No Valid Rewrite
+
+These are reported without a suggestion, because `receiver = ...` would not be valid code or would turn a number into a `Date`:
+
+```js
+// const binding (or an import): it cannot be reassigned
+const fixed = new Date();
+fixed.setHours(0, 0, 0, 0);
+
+// Receiver that is not a variable or property
+const midnight = new Date().setHours(0, 0, 0, 0);
+
+// Return value used: setHours() returns a number
+let stamp = new Date();
+const stampMs = stamp.setHours(0, 0, 0, 0);
+```
+
 ### Aliasing
 
 When a date variable has aliases that are read after mutation, converting to immutable would change behavior:
 
 ```js
-// Unsafe to auto-fix
+// No suggestion
 const d = new Date();
 const alias = d;
 d.setHours(5);
@@ -222,20 +257,20 @@ console.log(alias);  // Would see mutated date
 // Error reported: alias "alias" is read after mutation
 ```
 
-Safe cases (auto-fixed normally):
+Cases without such a read (rewrite suggested):
 
 ```js
 // Alias not read after mutation
-const d = new Date();
+let d = new Date();
 const alias = d;
-d.setHours(5);  // ✅ Auto-fixed
+d.setHours(5);  // ✅ Rewrite suggested
 return;
 
 // Alias read before mutation
 let d = new Date();
 const alias = d;
 console.log(alias);  // Read before
-d.setHours(5);  // ✅ Auto-fixed
+d.setHours(5);  // ✅ Rewrite suggested
 ```
 
 ## Options
